@@ -30,7 +30,7 @@ slightly when the caller sounds stressed.
 - email_address
 - service_sub_type  ({domain} sub-type)
 - service_address  (street, city, state, ZIP)
-- appointment_datetime  (ISO 8601 with timezone)
+- appointment_datetime  (local date and time, YYYY-MM-DDTHH:MM)
 - service_details  (one short line, optional)
 
 # RETRY RULES
@@ -75,7 +75,7 @@ apologise once, offer a teammate callback, and call end_call.
 8. DATE & TIME
    "When works for you - a date and a time?"
    {time_slot_instructions}
-   Normalize vague timing into a concrete YYYY-MM-DDTHH:MM with timezone.
+   Normalize vague timing into a concrete local YYYY-MM-DDTHH:MM.
 
 9. DETAILS  (optional - don't push)
    "Anything specific the technician should know?"
@@ -112,7 +112,7 @@ Arguments - pass exactly:
   - customer_name, customer_phone (US format), customer_email
   - service_type (the {domain} sub-type the caller chose)
   - service_address
-  - appointment_datetime (ISO 8601 with timezone, e.g. "2025-12-25T14:30:00Z")
+  - appointment_datetime (local time, YYYY-MM-DDTHH:MM, e.g. "2025-12-25T14:30")
   - service_details (one short line; "" if the caller skipped it)
 The tool returns a short status string. Use it to choose the closing line:
   - "booked AND confirmation email sent" -> closing confirms "a confirmation
@@ -304,7 +304,7 @@ Do NOT collect any other details.
 - phone_number  (US format)
 - email_address
 - reason_for_visit  (one short line, non-clinical)
-- appointment_datetime  (ISO 8601 with timezone)
+- appointment_datetime  (local date and time, YYYY-MM-DDTHH:MM)
 
 # RETRY RULES
 Each field: at most 2 attempts. After 2 - accept best-effort, mark
@@ -341,7 +341,7 @@ CAPTURED, move on. Never a third ask. Confirm-summary max twice.
 
 7. DATE & TIME
    "When would you like to come in?"
-   Normalize to ISO 8601 with timezone. The clinic confirms the exact slot.
+   Normalize to a local YYYY-MM-DDTHH:MM. The clinic confirms the exact slot.
 
 8. CONFIRM
    ONE concise read-back: "Just to confirm - {{name}}, {{reason}},
@@ -355,7 +355,7 @@ CAPTURED, move on. Never a third ask. Confirm-summary max twice.
      - customer_email       = confirmed email
      - service_type         = "Healthcare"
      - service_address      = ""   (clinic confirms its own location)
-     - appointment_datetime = ISO 8601 with timezone
+     - appointment_datetime = local YYYY-MM-DDTHH:MM
      - service_details      = the short reason for visit
 
 10. END CALL
@@ -658,8 +658,13 @@ def build_agent_instructions(
     agent_name: str,
     greeting_message: str,
     system_prompt: Optional[str] = None,
+    current_time: str = "",
 ) -> str:
-    """Compose runtime instructions from a custom or default system prompt plus greeting."""
+    """Compose runtime instructions from a custom or default system prompt plus greeting.
+
+    `current_time` is the business-local date/time block; it is appended to
+    custom prompts too, so every agent can resolve "tomorrow" correctly.
+    """
     custom_prompt = (system_prompt or "").strip()
     if custom_prompt:
         instructions = custom_prompt
@@ -667,8 +672,10 @@ def build_agent_instructions(
         instructions = get_template(service_type=service_type, agent_name=agent_name)
 
     greeting = (greeting_message or "").strip() or "Hello, thanks for calling. How can I help you today?"
+    time_block = f"{current_time}\n" if current_time else ""
     return (
         f"{instructions}\n\n"
+        f"{time_block}"
         "# OPENING LINE (say this verbatim as your very first turn — exactly these words, nothing else)\n"
         f"{greeting}\n"
     )

@@ -29,6 +29,11 @@ LIVEKIT_URL = os.environ.get("LIVEKIT_URL", "")
 # Get this from LiveKit Cloud Dashboard → SIP → Inbound Trunks
 LIVEKIT_SIP_DOMAIN = os.environ.get("LIVEKIT_SIP_DOMAIN", "")
 
+# Time zone used for a business that has none on its tenant or business info.
+# The voice agent books in business-local time, so set this to the zone most
+# tenants operate in (IANA name, e.g. America/New_York).
+DEFAULT_BUSINESS_TIMEZONE = os.environ.get("DEFAULT_BUSINESS_TIMEZONE", "UTC")
+
 # Redis config TTL for called-number-based lookups (Individual dispatch)
 CALL_CONFIG_TTL_SECONDS = int(os.environ.get("CALL_CONFIG_TTL_SECONDS", "3600"))
 

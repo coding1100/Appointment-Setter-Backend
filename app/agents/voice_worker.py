@@ -21,6 +21,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from livekit import agents
 from livekit.agents import Agent, AgentSession, function_tool
@@ -39,6 +40,7 @@ from app.core.config import (
     LIVEKIT_API_SECRET,
     LIVEKIT_URL,
 )
+from app.core.business_time import describe_current_time, local_wall_clock_to_utc, resolve_business_timezone
 from app.core.prompts import build_agent_instructions
 
 # Prebuilt Gemini Live voices.
@@ -130,9 +132,12 @@ class VoiceAgent(Agent):
         agent_name: str = "",
         service_type: str = "",
         job_ctx: Optional[agents.JobContext] = None,
+        business_tz: ZoneInfo = ZoneInfo("UTC"),
     ):
         super().__init__(instructions=instructions)
         self.tenant_id = tenant_id
+        # Appointment times arrive as business-local wall-clock time.
+        self.business_tz = business_tz
         self.call_id = call_id
         # Agent context — auto-injected into capture_lead notifications so
         # the LLM never has to know or pass its own identity. The team's
@@ -187,7 +192,9 @@ class VoiceAgent(Agent):
         """Persist the appointment and send confirmation emails.
 
         Call this EXACTLY ONCE, after the caller has confirmed every field.
-        `appointment_datetime` must be ISO 8601 (e.g. "2025-12-25T14:30:00Z").
+        `appointment_datetime` is the business's LOCAL date and time as
+        YYYY-MM-DDTHH:MM (e.g. "2025-12-25T14:30"), exactly as agreed with the
+        caller, with no time zone; the server converts it to UTC.
         Returns a short status string for the LLM to react to: on success it
         instructs the LLM to deliver the closing line and call end_call; on
         failure it instructs the LLM to apologise and offer to retry.
@@ -202,8 +209,9 @@ class VoiceAgent(Agent):
                 "Booking failed: missing tenant context. Apologise to the "
                 "caller and call end_call."
             )
+        logger.info("[BOOK] requested appointment_datetime=%r tz=%s", appointment_datetime, self.business_tz.key)
         try:
-            appointment_dt = _parse_iso_datetime(appointment_datetime)
+            appointment_dt = local_wall_clock_to_utc(appointment_datetime, self.business_tz)
         except ValueError as exc:
             logger.warning("[BOOK] Bad datetime from LLM: %s", exc)
             return (
@@ -249,6 +257,9 @@ class VoiceAgent(Agent):
                 "caller a different time or call end_call."
             )
 
+        # Emails show the time the caller agreed to, in the business's zone.
+        local_appointment_dt = appointment_dt.astimezone(self.business_tz)
+
         # Team-notification email — uses the SAME generic `send_lead_notification`
         # primitive that capture_lead uses, so the team inbox gets one
         # consistent format for every captured "thing" across every agent
@@ -260,7 +271,7 @@ class VoiceAgent(Agent):
                 customer_name=clean_name,
                 customer_phone=customer_phone.strip(),
                 customer_email=clean_email or "",
-                appointment_datetime=appointment_dt,
+                appointment_datetime=local_appointment_dt,
                 service_type=clean_service,
                 service_address=clean_address,
                 service_details=clean_details or "",
@@ -285,7 +296,7 @@ class VoiceAgent(Agent):
                     await appointment_service.email_service.send_appointment_confirmation(
                         clean_email,
                         clean_name,
-                        appointment_dt,
+                        local_appointment_dt,
                         clean_service,
                         clean_address,
                         appointment_id=appointment.get("id"),
@@ -672,6 +683,16 @@ class VoiceAgent(Agent):
 # =========================================================
 # ENTRYPOINT
 # =========================================================
+async def _load_business_timezone(tenant_id: Optional[str]) -> ZoneInfo:
+    """Business time zone: tenant record, then business info, then DEFAULT_BUSINESS_TIMEZONE."""
+    from app.services.store import store
+
+    if not tenant_id:
+        return resolve_business_timezone([])
+    tenant, business = await asyncio.gather(store.get_tenant(tenant_id), store.get_business_config(tenant_id))
+    return resolve_business_timezone([(tenant or {}).get("timezone"), (business or {}).get("timezone")])
+
+
 async def entrypoint(ctx: agents.JobContext):
     logger.info("=" * 80)
     logger.info("[WORKER ENTRYPOINT] Voice agent starting")
@@ -745,11 +766,13 @@ async def entrypoint(ctx: agents.JobContext):
     agent_data = config.get("agent_data") or {}
     agent_name = agent_data.get("name", "Assistant")
     greeting_message = agent_data.get("greeting_message") or ""
+    business_tz = await _load_business_timezone(tenant_id)
     instructions = build_agent_instructions(
         service_type=service_type,
         agent_name=agent_name,
         greeting_message=greeting_message,
         system_prompt=agent_data.get("system_prompt"),
+        current_time=describe_current_time(business_tz),
     )
 
     # 5️⃣ Create agent. Pass the JobContext through so the agent can call
@@ -764,6 +787,7 @@ async def entrypoint(ctx: agents.JobContext):
         agent_name=agent_name,
         service_type=service_type,
         job_ctx=ctx,
+        business_tz=business_tz,
     )
 
 # =====================================================
