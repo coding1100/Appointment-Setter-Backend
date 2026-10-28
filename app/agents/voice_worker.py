@@ -76,6 +76,10 @@ _GEMINI_LIVE_REALTIME_INPUT_CONFIG = RealtimeInputConfig(
 # headroom for slow speech / corrections.
 MAX_CALL_DURATION_SECONDS = int(os.environ.get("VOICE_AGENT_MAX_CALL_DURATION", "300"))
 
+# How long shutdown waits for background side effects (team emails). Must stay
+# under the worker's 10s shutdown_process_timeout.
+BACKGROUND_DRAIN_TIMEOUT_S = 8.0
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("VoiceAgentWorker")
 
@@ -140,6 +144,27 @@ class VoiceAgent(Agent):
         self._job_ctx = job_ctx
         self._booking_completed = False  # idempotency guard for book_appointment
         self._lead_captured = False      # idempotency guard for capture_lead
+        # Side effects the caller should not wait on (team emails). Kept until
+        # the job shuts down so a hang-up never cancels them mid-send.
+        self._background_tasks: set[asyncio.Task] = set()
+
+    def _run_in_background(self, coro, name: str) -> None:
+        task = asyncio.create_task(coro, name=name)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def drain_background_tasks(self) -> None:
+        """Shutdown hook: let pending side effects finish before the job exits.
+
+        Bounded below the worker's 10s `shutdown_process_timeout` so shutdown
+        stays clean. https://docs.livekit.io/agents/server/job/
+        """
+        if not self._background_tasks:
+            return
+        _, pending = await asyncio.wait(set(self._background_tasks), timeout=BACKGROUND_DRAIN_TIMEOUT_S)
+        for task in pending:
+            logger.error("[SHUTDOWN] background task %s did not finish; cancelling", task.get_name())
+            task.cancel()
 
     # ------------------------------------------------------------------
     # Tool: book the appointment + send emails
@@ -220,6 +245,26 @@ class VoiceAgent(Agent):
                 "caller a different time or call end_call."
             )
 
+        # Team-notification email — uses the SAME generic `send_lead_notification`
+        # primitive that capture_lead uses, so the team inbox gets one
+        # consistent format for every captured "thing" across every agent
+        # vertical (appointment bookings AND lead captures). The caller never
+        # hears about it, so it runs in the background instead of adding an
+        # SMTP round trip (1-3s) of silence before the agent replies.
+        self._run_in_background(
+            self._notify_team_of_booking(
+                customer_name=clean_name,
+                customer_phone=customer_phone.strip(),
+                customer_email=clean_email or "",
+                appointment_datetime=appointment_dt,
+                service_type=clean_service,
+                service_address=clean_address,
+                service_details=clean_details or "",
+                appointment_id=appointment.get("id") or "",
+            ),
+            name=f"team-email:{appointment.get('id')}",
+        )
+
         # Send the customer confirmation ourselves so we can read the
         # boolean status. `send_appointment_confirmation` catches its own
         # SMTP errors and returns False, logging the cause; we use that
@@ -246,32 +291,10 @@ class VoiceAgent(Agent):
             except Exception:
                 logger.exception("[BOOK] customer confirmation email send raised")
 
-        # Team-notification email — uses the SAME generic `send_lead_notification`
-        # primitive that capture_lead uses, so the team inbox gets one
-        # consistent format for every captured "thing" across every agent
-        # vertical (appointment bookings AND lead captures). Non-fatal: we
-        # never let a flaky team email sink the booking.
-        team_email_sent = False
-        try:
-            team_email_sent = await self._send_team_lead_notification_for_appointment(
-                customer_name=clean_name,
-                customer_phone=customer_phone.strip(),
-                customer_email=clean_email or "",
-                appointment_datetime=appointment_dt,
-                service_type=clean_service,
-                service_address=clean_address,
-                service_details=clean_details or "",
-                appointment_id=appointment.get("id") or "",
-            )
-        except Exception as exc:
-            logger.warning("[BOOK] Team notification failed (non-fatal): %s", exc)
-
         self._booking_completed = True
         logger.info(
-            "[BOOK] Created appointment id=%s tenant=%s call=%s "
-            "customer_email_sent=%s team_email_sent=%s",
-            appointment.get("id"), self.tenant_id, self.call_id,
-            customer_email_sent, team_email_sent,
+            "[BOOK] Created appointment id=%s tenant=%s call=%s customer_email_sent=%s",
+            appointment.get("id"), self.tenant_id, self.call_id, customer_email_sent,
         )
         if customer_email_sent:
             return (
@@ -463,6 +486,14 @@ class VoiceAgent(Agent):
             )
         return "Appointment confirmation email sent successfully."
 
+    async def _notify_team_of_booking(self, **booking) -> None:
+        """Background wrapper: never lets a flaky team email sink the booking."""
+        try:
+            sent = await self._send_team_lead_notification_for_appointment(**booking)
+            logger.info("[BOOK] team notification for %s sent=%s", booking.get("appointment_id"), sent)
+        except Exception as exc:
+            logger.warning("[BOOK] Team notification failed (non-fatal): %s", exc)
+
     async def _send_team_lead_notification_for_appointment(
         self,
         customer_name: str,
@@ -643,19 +674,17 @@ async def entrypoint(ctx: agents.JobContext):
     logger.info(f"[WORKER ENTRYPOINT] Room: {ctx.room.name}")
     logger.info("=" * 80)
 
-    # 1️⃣ Connect first
+    # 1️⃣ Connect, then wait for the caller. `wait_for_participant` returns as
+    # soon as the caller is in the room (immediately if they already are), so
+    # there is no fixed delay and no race with a slow SIP join.
+    # https://docs.livekit.io/agents/server/job/
     await ctx.connect()
-    await asyncio.sleep(0.5)
+    caller = await ctx.wait_for_participant()
 
     # 2️⃣ Determine connection type: SIP (phone) or WebRTC (browser)
-    sip_participant = None
-    for p in ctx.room.remote_participants.values():
-        if p.attributes:
-            # Check if this is a SIP participant (has SIP attributes)
-            attrs = p.attributes
-            if attrs.get("lk_callid") or attrs.get("sip.h.x-lk-callid") or attrs.get("sip.twilio.callSid"):
-                sip_participant = p
-                break
+    attrs = caller.attributes or {}
+    is_sip = bool(attrs.get("lk_callid") or attrs.get("sip.h.x-lk-callid") or attrs.get("sip.twilio.callSid"))
+    sip_participant = caller if is_sip else None
 
     config = None
     tenant_id = None
@@ -773,6 +802,7 @@ async def entrypoint(ctx: agents.JobContext):
         ),
     )
 
+    ctx.add_shutdown_callback(agent.drain_background_tasks)
     await session.start(room=ctx.room, agent=agent)
     logger.info("[WORKER ENTRYPOINT] ✓ Agent session started")
 
