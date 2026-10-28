@@ -1,16 +1,18 @@
 """
 LiveKit Voice Agent Worker
 ===========================
-Runs Gemini Live (`gemini-2.5-flash-native-audio-preview-12-2025`) end-to-end:
-the model handles VAD, turn-taking, STT, LLM reasoning and TTS in a single
-realtime session. This worker connects to LiveKit and handles voice agent
-sessions for inbound telephony.
+Runs Gemini Live (`gemini-3.8-live`) end-to-end: the model handles VAD,
+turn-taking, STT, LLM reasoning and TTS in a single realtime session. This
+worker connects to LiveKit and handles voice agent sessions for inbound
+telephony.
 
-NOTE: We stay on the 2.5 native-audio model rather than 3.1-flash-live
-because 3.1 disables every programmatic "agent speaks first" mechanism
-(`proactivity`, `generate_reply()`, `update_instructions()` are all
-ignored/unsupported by the LiveKit google plugin), which breaks the
-opening greeting. See https://github.com/livekit/agents/issues/5260
+NOTE: `gemini-3.8-live` is Google's default model for low-latency voice
+agents and needs livekit-plugins-google >= 1.8 (older plugins are rejected
+with a 1007 on connect). Its proactive audio is always on and must not be
+set explicitly, and `generate_reply()` works for the opening greeting. The
+model can be switched back to 2.5 with the GEMINI_LIVE_MODEL env var.
+https://ai.google.dev/gemini-api/docs/models/gemini-3.8-live
+https://docs.livekit.io/agents/models/realtime/plugins/gemini/
 """
 
 import asyncio
@@ -39,7 +41,7 @@ from app.core.config import (
 )
 from app.core.prompts import build_agent_instructions
 
-# Gemini Live voices supported by `gemini-live-2.5-flash-native-audio`.
+# Prebuilt Gemini Live voices.
 # https://ai.google.dev/gemini-api/docs/live#voices
 _GEMINI_LIVE_VOICES = frozenset({
     "Achernar", "Achird", "Algenib", "Algieba", "Alnilam", "Aoede", "Autonoe",
@@ -49,11 +51,13 @@ _GEMINI_LIVE_VOICES = frozenset({
     "Umbriel", "Vindemiatrix", "Zephyr", "Zubenelgenubi",
 })
 GEMINI_LIVE_DEFAULT_VOICE = "Puck"
-# Gemini-API-compatible Live model (uses GOOGLE_API_KEY). The plain
-# `gemini-live-2.5-flash-native-audio` alias is a VertexAI-only model and
-# requires a GCP project + `vertexai=True`. The `-preview-12-2025` suffix
-# is the corresponding Gemini API endpoint.
-GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-12-2025"
+# Gemini API Live model (uses GOOGLE_API_KEY). Overridable so a rollout can be
+# rolled back from .env without a deploy, e.g.
+# GEMINI_LIVE_MODEL=gemini-2.5-flash-native-audio-preview-12-2025
+GEMINI_LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.8-live")
+# The 2.5 native-audio models only greet first with proactive audio enabled;
+# 3.x models have it always on and reject the setting.
+_GEMINI_LIVE_PROACTIVITY = {"proactivity": True} if GEMINI_LIVE_MODEL.startswith("gemini-2.5") else {}
 
 # Server-side automatic activity detection — replaces client-side VAD +
 # AgentSession endpointing. The defaults Live ships with are tuned for
@@ -602,9 +606,9 @@ class VoiceAgent(Agent):
 
         # Step 2b: suppress a repeated closing line.
         #
-        # `proactivity=True` (which we need so the model OPENS the call with
-        # the greeting) also makes the model spontaneously start a SECOND
-        # turn — another goodbye / "is there anything else?" — in the gap
+        # Proactive audio (always on for gemini-3.8-live) can make the model
+        # spontaneously start a SECOND turn — another goodbye / "is there
+        # anything else?" — in the gap
         # between the intended goodbye draining above and the room being
         # deleted below. The caller hears the closing line twice.
         #
@@ -772,9 +776,8 @@ async def entrypoint(ctx: agents.JobContext):
     # client-side endpointing knobs — they'd just add a redundant
     # processing hop before the model sees the audio.
     #
-    # Latency tuning lives on the RealtimeModel via `realtime_input_config`
-    # and `proactivity` — both of which push tightening to the model
-    # boundary where it actually matters.
+    # Latency tuning lives on the RealtimeModel via `realtime_input_config`,
+    # which pushes tightening to the model boundary where it actually matters.
     # https://ai.google.dev/gemini-api/docs/live
     chosen_voice = (config.get("voice_id") or "").strip()
     live_voice = chosen_voice if chosen_voice in _GEMINI_LIVE_VOICES else GEMINI_LIVE_DEFAULT_VOICE
@@ -795,10 +798,7 @@ async def entrypoint(ctx: agents.JobContext):
             input_audio_transcription=None,
             output_audio_transcription=None,
             realtime_input_config=_GEMINI_LIVE_REALTIME_INPUT_CONFIG,
-            # Proactive audio: lets the model open the conversation (the
-            # greeting) and supports generate_reply()-driven first turns.
-            # Supported on the 2.5 native-audio model.
-            proactivity=True,
+            **_GEMINI_LIVE_PROACTIVITY,
         ),
     )
 
