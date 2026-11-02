@@ -658,12 +658,13 @@ def build_agent_instructions(
     agent_name: str,
     greeting_message: str,
     system_prompt: Optional[str] = None,
-    current_time: str = "",
+    schedule_context: str = "",
 ) -> str:
     """Compose runtime instructions from a custom or default system prompt plus greeting.
 
-    `current_time` is the business-local date/time block; it is appended to
-    custom prompts too, so every agent can resolve "tomorrow" correctly.
+    `schedule_context` is the business-local date/time and opening hours; it is
+    appended to custom prompts too, so every agent resolves "tomorrow" correctly
+    and only offers bookable times.
     """
     custom_prompt = (system_prompt or "").strip()
     if custom_prompt:
@@ -672,10 +673,10 @@ def build_agent_instructions(
         instructions = get_template(service_type=service_type, agent_name=agent_name)
 
     greeting = (greeting_message or "").strip() or "Hello, thanks for calling. How can I help you today?"
-    time_block = f"{current_time}\n" if current_time else ""
+    schedule_block = f"{schedule_context}\n" if schedule_context else ""
     return (
         f"{instructions}\n\n"
-        f"{time_block}"
+        f"{schedule_block}"
         "# OPENING LINE (say this verbatim as your very first turn — exactly these words, nothing else)\n"
         f"{greeting}\n"
     )

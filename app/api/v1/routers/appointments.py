@@ -8,7 +8,7 @@ from typing import Dict, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.api.v1.routers.auth import get_current_user_from_token, require_app_access, verify_tenant_access
-from app.api.v1.services.appointment import appointment_service
+from app.api.v1.services.appointment import AppointmentSlotUnavailable, appointment_service
 from app.api.v1.services.scheduling import scheduling_service
 
 router = APIRouter(prefix="/appointments", tags=["appointments"], dependencies=[Depends(require_app_access("appointment_setter"))])
@@ -47,6 +47,8 @@ async def create_appointment(
 
         return {"message": "Appointment created successfully", "appointment": appointment}
 
+    except AppointmentSlotUnavailable as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except HTTPException:
         raise
     except Exception as e:

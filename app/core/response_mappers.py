@@ -127,6 +127,8 @@ def to_agent_response(agent_dict: Dict[str, Any]) -> AgentResponse:
             greeting_message=agent_dict.get("greeting_message", ""),
             service_type=agent_dict.get("service_type", ""),
             system_prompt=agent_dict.get("system_prompt", "") or "",
+            timezone=agent_dict.get("timezone") or "",
+            working_hours=agent_dict.get("working_hours") or {},
             status=agent_dict.get("status", "inactive"),
             created_at=agent_dict.get("created_at", ""),
             updated_at=agent_dict.get("updated_at", ""),

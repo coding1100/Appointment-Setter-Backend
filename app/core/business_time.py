@@ -21,6 +21,15 @@ logger = logging.getLogger(__name__)
 LOCAL_DATETIME_FORMAT_HINT = "YYYY-MM-DDTHH:MM"
 
 
+def validate_timezone(name: str) -> str:
+    """Return `name` if it is a valid IANA time zone, else raise ValueError."""
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ValueError(f"unknown time zone {name!r}; use an IANA name such as America/New_York") from None
+    return name
+
+
 def resolve_business_timezone(candidates: Iterable[Optional[str]]) -> ZoneInfo:
     """First valid IANA zone among `candidates`, else DEFAULT_BUSINESS_TIMEZONE."""
     for name in candidates:

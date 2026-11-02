@@ -41,6 +41,7 @@ from app.core.config import (
     LIVEKIT_URL,
 )
 from app.core.business_time import describe_current_time, local_wall_clock_to_utc, resolve_business_timezone
+from app.core.opening_hours import describe_opening_hours, opening_hours_error
 from app.core.prompts import build_agent_instructions
 
 # Prebuilt Gemini Live voices.
@@ -85,6 +86,9 @@ MAX_CALL_DURATION_SECONDS = int(os.environ.get("VOICE_AGENT_MAX_CALL_DURATION", 
 # How long shutdown waits for background side effects (team emails). Must stay
 # under the worker's 10s shutdown_process_timeout.
 BACKGROUND_DRAIN_TIMEOUT_S = 8.0
+
+# Length of every appointment the voice agent books.
+APPOINTMENT_DURATION_MINUTES = 60
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("VoiceAgentWorker")
@@ -133,11 +137,14 @@ class VoiceAgent(Agent):
         service_type: str = "",
         job_ctx: Optional[agents.JobContext] = None,
         business_tz: ZoneInfo = ZoneInfo("UTC"),
+        working_hours: Optional[dict] = None,
     ):
         super().__init__(instructions=instructions)
         self.tenant_id = tenant_id
         # Appointment times arrive as business-local wall-clock time.
         self.business_tz = business_tz
+        # Empty on agents created before opening hours were required: no hours check.
+        self.working_hours = working_hours or {}
         self.call_id = call_id
         # Agent context — auto-injected into capture_lead notifications so
         # the LLM never has to know or pass its own identity. The team's
@@ -219,7 +226,18 @@ class VoiceAgent(Agent):
                 "and time clearly."
             )
 
-        from app.api.v1.services.appointment import appointment_service
+        if self.working_hours:
+            outside_hours = opening_hours_error(
+                appointment_dt.astimezone(self.business_tz), APPOINTMENT_DURATION_MINUTES, self.working_hours
+            )
+            if outside_hours:
+                logger.info("[BOOK] Rejected %s: %s", appointment_datetime, outside_hours)
+                return (
+                    f"Booking failed: {outside_hours}. Tell the caller and offer a time "
+                    "within opening hours."
+                )
+
+        from app.api.v1.services.appointment import AppointmentSlotUnavailable, appointment_service
 
         clean_email = (customer_email or "").strip() or None
         clean_name = customer_name.strip()
@@ -238,9 +256,16 @@ class VoiceAgent(Agent):
                 appointment_datetime=appointment_dt,
                 service_details=clean_details,
                 call_id=self.call_id,
+                duration_minutes=APPOINTMENT_DURATION_MINUTES,
                 # Own the email path so we can tell the LLM whether it
                 # actually went out, instead of pretending success.
                 send_email=False,
+            )
+        except AppointmentSlotUnavailable as exc:
+            logger.info("[BOOK] Rejected %s: %s", appointment_datetime, exc)
+            return (
+                f"Booking failed: {exc}. Tell the caller why in plain words and "
+                "offer a different time."
             )
         except Exception:
             logger.exception("[BOOK] create_appointment crashed")
@@ -250,11 +275,11 @@ class VoiceAgent(Agent):
             )
 
         if not appointment:
-            # create_appointment returns None on validation/persistence errors;
-            # it has already logged the cause.
+            # create_appointment returns None when saving fails; it has
+            # already logged the cause.
             return (
-                "Booking failed (the time may be unavailable). Offer the "
-                "caller a different time or call end_call."
+                "Booking failed due to a system error. Apologise to the "
+                "caller and call end_call."
             )
 
         # Emails show the time the caller agreed to, in the business's zone.
@@ -683,10 +708,12 @@ class VoiceAgent(Agent):
 # =========================================================
 # ENTRYPOINT
 # =========================================================
-async def _load_business_timezone(tenant_id: Optional[str]) -> ZoneInfo:
-    """Business time zone: tenant record, then business info, then DEFAULT_BUSINESS_TIMEZONE."""
+async def _load_business_timezone(tenant_id: Optional[str], agent_timezone: str) -> ZoneInfo:
+    """Business time zone: the agent's setting, then tenant record, then business info, then DEFAULT_BUSINESS_TIMEZONE."""
     from app.services.store import store
 
+    if agent_timezone:
+        return resolve_business_timezone([agent_timezone])
     if not tenant_id:
         return resolve_business_timezone([])
     tenant, business = await asyncio.gather(store.get_tenant(tenant_id), store.get_business_config(tenant_id))
@@ -766,13 +793,19 @@ async def entrypoint(ctx: agents.JobContext):
     agent_data = config.get("agent_data") or {}
     agent_name = agent_data.get("name", "Assistant")
     greeting_message = agent_data.get("greeting_message") or ""
-    business_tz = await _load_business_timezone(tenant_id)
+    business_tz = await _load_business_timezone(tenant_id, agent_data.get("timezone") or "")
+    working_hours = agent_data.get("working_hours") or {}
+    if not working_hours:
+        logger.warning("[WORKER ENTRYPOINT] Agent %s has no opening hours; bookings are not limited to them", agent_data.get("id"))
+    schedule_context = describe_current_time(business_tz)
+    if working_hours:
+        schedule_context += describe_opening_hours(working_hours, APPOINTMENT_DURATION_MINUTES)
     instructions = build_agent_instructions(
         service_type=service_type,
         agent_name=agent_name,
         greeting_message=greeting_message,
         system_prompt=agent_data.get("system_prompt"),
-        current_time=describe_current_time(business_tz),
+        schedule_context=schedule_context,
     )
 
     # 5️⃣ Create agent. Pass the JobContext through so the agent can call
@@ -788,6 +821,7 @@ async def entrypoint(ctx: agents.JobContext):
         service_type=service_type,
         job_ctx=ctx,
         business_tz=business_tz,
+        working_hours=working_hours,
     )
 
 # =====================================================
