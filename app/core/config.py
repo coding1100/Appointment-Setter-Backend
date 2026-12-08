@@ -28,6 +28,11 @@ LIVEKIT_URL = os.environ.get("LIVEKIT_URL", "")
 # Example: 3nbu801ppzl.sip.livekit.cloud (NOT the WebSocket domain)
 # Get this from LiveKit Cloud Dashboard → SIP → Inbound Trunks
 LIVEKIT_SIP_DOMAIN = os.environ.get("LIVEKIT_SIP_DOMAIN", "")
+# Name the voice worker registers under, and the SIP dispatch rule that routes
+# calls to it. Give each deployment that shares a LiveKit project its own pair,
+# otherwise LiveKit can hand one deployment's calls to the other's worker.
+LIVEKIT_AGENT_NAME = os.environ.get("LIVEKIT_AGENT_NAME", "voice-agent")
+LIVEKIT_DISPATCH_RULE_NAME = os.environ.get("LIVEKIT_DISPATCH_RULE_NAME", "dispatch-rule-global")
 
 # Time zone used for a business that has none on its tenant or business info.
 # The voice agent books in business-local time, so set this to the zone most

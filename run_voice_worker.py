@@ -4,8 +4,8 @@ LiveKit Voice Agent Worker
 Starts the voice agent worker that handles inbound telephony calls.
 
 ARCHITECTURE (LiveKit Official Telephony Flow - Multi-Tenant Design):
-- ONE worker with agent_name="voice-agent" handles ALL phone numbers
-- Each phone number has its own dispatch rule pointing to "voice-agent"
+- ONE worker with agent_name=LIVEKIT_AGENT_NAME (default "voice-agent") handles ALL phone numbers
+- Each phone number has its own dispatch rule pointing to that agent name
 - Worker receives jobs when LiveKit creates rooms via dispatch rule
 - Worker extracts tenant_id, call_id, and called_number from SIP headers
 - Worker loads config from Redis: tenant_config:<tenant_id>:<call_id>
@@ -32,9 +32,9 @@ load_dotenv()
 
 from livekit import agents
 from app.agents.voice_worker import entrypoint
-from app.core.config import LIVEKIT_API_KEY, LIVEKIT_API_SECRET, LIVEKIT_URL
+from app.core.config import LIVEKIT_AGENT_NAME, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, LIVEKIT_URL
 
-AGENT_NAME = "voice-agent"
+AGENT_NAME = LIVEKIT_AGENT_NAME
 
 # -------------------------------------------------
 # Production worker tuning (LiveKit official defaults)

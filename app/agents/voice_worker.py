@@ -36,6 +36,7 @@ from google.genai.types import (
 
 from app.core.async_redis import async_redis_client
 from app.core.config import (
+    LIVEKIT_AGENT_NAME,
     LIVEKIT_API_KEY,
     LIVEKIT_API_SECRET,
     LIVEKIT_URL,
@@ -933,6 +934,6 @@ if __name__ == "__main__":
             api_key=LIVEKIT_API_KEY,
             api_secret=LIVEKIT_API_SECRET,
             ws_url=LIVEKIT_URL,
-            agent_name="voice-agent",
+            agent_name=LIVEKIT_AGENT_NAME,
         )
     )

@@ -5,7 +5,7 @@ Handles SIP trunk, dispatch rules, and phone number webhook configuration.
 ARCHITECTURE:
 - Each phone number gets its own SIP inbound trunk
 - Each phone number gets its own dispatch rule (auto-created)
-- ALL dispatch rules use single global agentName: "voice-agent"
+- ALL dispatch rules use single global agentName (LIVEKIT_AGENT_NAME, default "voice-agent")
 - One worker handles ALL phone numbers (multi-tenant design)
 - Dispatch rule uses Individual mode with roomPrefix="call-"
 - Tenant routing is handled via SIP headers (X-LK-TenantId, X-LK-CallId)
@@ -22,8 +22,10 @@ from twilio.base.exceptions import TwilioException
 from twilio.rest import Client
 
 from app.core.config import (
+    LIVEKIT_AGENT_NAME,
     LIVEKIT_API_KEY,
     LIVEKIT_API_SECRET,
+    LIVEKIT_DISPATCH_RULE_NAME,
     LIVEKIT_SIP_DOMAIN,
     LIVEKIT_URL,
 )
@@ -37,7 +39,7 @@ logger = logging.getLogger(__name__)
 # Expected dispatch rule configuration
 EXPECTED_ROOM_PREFIX = "call-"
 # Single global agent name - one worker handles all phone numbers
-GLOBAL_AGENT_NAME = "voice-agent"
+GLOBAL_AGENT_NAME = LIVEKIT_AGENT_NAME
 
 
 async def _run_twilio_sync(func: Callable) -> Any:
@@ -396,7 +398,7 @@ class SIPConfigurationService:
             # Use single global agent name for all phone numbers
             agent_name = GLOBAL_AGENT_NAME
             # Single global rule name for all phone numbers
-            rule_name = "dispatch-rule-global"
+            rule_name = LIVEKIT_DISPATCH_RULE_NAME
             
             logger.info(f"[DISPATCH] Ensuring global dispatch rule with trunk={trunk_id} for phone={phone_number}, agent={agent_name}")
             

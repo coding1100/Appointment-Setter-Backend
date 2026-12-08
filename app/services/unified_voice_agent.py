@@ -41,6 +41,7 @@ from twilio.twiml.voice_response import Dial, VoiceResponse
 from app.core.async_redis import async_redis_client
 from app.core.config import (
     CALL_CONFIG_TTL_SECONDS,
+    LIVEKIT_AGENT_NAME,
     LIVEKIT_API_KEY,
     LIVEKIT_API_SECRET,
     LIVEKIT_SIP_DOMAIN,
@@ -973,7 +974,7 @@ Business: {business_name}"""
                 api.VideoGrants(room_join=True, room=room_name, can_publish=True, can_subscribe=True, can_publish_data=True)
             )
             # Explicit agent dispatch is required because the worker sets agent_name.
-            # Dispatch the "voice-agent" when the participant connects (per LiveKit docs).
+            # Dispatch the voice worker (LIVEKIT_AGENT_NAME) when the participant connects (per LiveKit docs).
             token.with_room_config(
                 api.RoomConfiguration(
                     # Preserve previous room settings from create_room
@@ -981,7 +982,7 @@ Business: {business_name}"""
                     max_participants=10,
                     agents=[
                         api.RoomAgentDispatch(
-                            agent_name="voice-agent",
+                            agent_name=LIVEKIT_AGENT_NAME,
                             metadata=json.dumps({"room": room_name}),
                         )
                     ],

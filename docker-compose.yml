@@ -7,7 +7,8 @@ services:
     container_name: appointment-setter-backend
     restart: unless-stopped
     ports:
-      - "8001:8000"
+      # Set BACKEND_PORT_BIND=127.0.0.1:8001 when a reverse proxy on the same host fronts the API.
+      - "${BACKEND_PORT_BIND:-8001}:8000"
 
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-production}
@@ -18,7 +19,7 @@ services:
       CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-https://app.samairep.com,http://localhost:3000,https://devapp.samairep.com}
       AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-true}
 
-      REDIS_URL: redis://redis:6379/0
+      REDIS_URL: redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379/0
       DATABASE_URL: postgresql+psycopg://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-appointment_setter}
 
 
@@ -93,8 +94,10 @@ services:
     image: redis:7-alpine
     container_name: appointment-setter-redis
     restart: unless-stopped
-    ports:
-      - "6379:6379"
+    # No published port: only containers on app-network reach Redis. A public
+    # 6379 with no password was taken over from the internet in October 2026.
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
 
     volumes:
       - redis-data:/data
@@ -102,10 +105,10 @@ services:
     networks:
       - app-network
 
-    command: redis-server --appendonly yes
+    command: ["sh", "-c", "exec redis-server --appendonly yes $${REDIS_PASSWORD:+--requirepass \"$$REDIS_PASSWORD\"}"]
 
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli $${REDIS_PASSWORD:+-a \"$$REDIS_PASSWORD\" --no-auth-warning} ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -142,7 +145,7 @@ services:
       DEBUG: "false"
       LOG_LEVEL: INFO
 
-      REDIS_URL: redis://redis:6379/0
+      REDIS_URL: redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379/0
       DATABASE_URL: postgresql+psycopg://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-appointment_setter}
 
 
@@ -196,12 +199,13 @@ services:
     # -------------------------------------------------------------------
     deploy:
       resources:
+        # Override on hosts with fewer cores: Docker rejects a CPU limit above the host's core count.
         limits:
-          cpus: "4.0"
-          memory: 8G
+          cpus: "${VOICE_WORKER_CPU_LIMIT:-4.0}"
+          memory: ${VOICE_WORKER_MEMORY_LIMIT:-8G}
         reservations:
-          cpus: "2.0"
-          memory: 4G
+          cpus: "${VOICE_WORKER_CPU_RESERVATION:-2.0}"
+          memory: ${VOICE_WORKER_MEMORY_RESERVATION:-4G}
 
     healthcheck:
       test: ["CMD-SHELL", "pgrep -f run_voice_worker.py || exit 1"]
@@ -222,7 +226,7 @@ services:
       DEBUG: "false"
       LOG_LEVEL: INFO
 
-      REDIS_URL: redis://redis:6379/0
+      REDIS_URL: redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379/0
       DATABASE_URL: postgresql+psycopg://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-appointment_setter}
 
       TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID}
