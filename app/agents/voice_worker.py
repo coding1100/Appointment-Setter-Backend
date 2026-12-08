@@ -1,16 +1,18 @@
 """
 LiveKit Voice Agent Worker
 ===========================
-Runs Gemini Live (`gemini-2.5-flash-native-audio-preview-12-2025`) end-to-end:
-the model handles VAD, turn-taking, STT, LLM reasoning and TTS in a single
-realtime session. This worker connects to LiveKit and handles voice agent
-sessions for inbound telephony.
+Runs Gemini Live (`gemini-3.8-live`) end-to-end: the model handles VAD,
+turn-taking, STT, LLM reasoning and TTS in a single realtime session. This
+worker connects to LiveKit and handles voice agent sessions for inbound
+telephony.
 
-NOTE: We stay on the 2.5 native-audio model rather than 3.1-flash-live
-because 3.1 disables every programmatic "agent speaks first" mechanism
-(`proactivity`, `generate_reply()`, `update_instructions()` are all
-ignored/unsupported by the LiveKit google plugin), which breaks the
-opening greeting. See https://github.com/livekit/agents/issues/5260
+NOTE: `gemini-3.8-live` is Google's default model for low-latency voice
+agents and needs livekit-plugins-google >= 1.8 (older plugins are rejected
+with a 1007 on connect). Its proactive audio is always on and must not be
+set explicitly, and `generate_reply()` works for the opening greeting. The
+model can be switched back to 2.5 with the GEMINI_LIVE_MODEL env var.
+https://ai.google.dev/gemini-api/docs/models/gemini-3.8-live
+https://docs.livekit.io/agents/models/realtime/plugins/gemini/
 """
 
 import asyncio
@@ -19,6 +21,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from livekit import agents
 from livekit.agents import Agent, AgentSession, function_tool
@@ -37,9 +40,11 @@ from app.core.config import (
     LIVEKIT_API_SECRET,
     LIVEKIT_URL,
 )
+from app.core.business_time import describe_current_time, local_wall_clock_to_utc, resolve_business_timezone
+from app.core.opening_hours import describe_opening_hours, opening_hours_error
 from app.core.prompts import build_agent_instructions
 
-# Gemini Live voices supported by `gemini-live-2.5-flash-native-audio`.
+# Prebuilt Gemini Live voices.
 # https://ai.google.dev/gemini-api/docs/live#voices
 _GEMINI_LIVE_VOICES = frozenset({
     "Achernar", "Achird", "Algenib", "Algieba", "Alnilam", "Aoede", "Autonoe",
@@ -49,11 +54,13 @@ _GEMINI_LIVE_VOICES = frozenset({
     "Umbriel", "Vindemiatrix", "Zephyr", "Zubenelgenubi",
 })
 GEMINI_LIVE_DEFAULT_VOICE = "Puck"
-# Gemini-API-compatible Live model (uses GOOGLE_API_KEY). The plain
-# `gemini-live-2.5-flash-native-audio` alias is a VertexAI-only model and
-# requires a GCP project + `vertexai=True`. The `-preview-12-2025` suffix
-# is the corresponding Gemini API endpoint.
-GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-12-2025"
+# Gemini API Live model (uses GOOGLE_API_KEY). Overridable so a rollout can be
+# rolled back from .env without a deploy, e.g.
+# GEMINI_LIVE_MODEL=gemini-2.5-flash-native-audio-preview-12-2025
+GEMINI_LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.8-live")
+# The 2.5 native-audio models only greet first with proactive audio enabled;
+# 3.x models have it always on and reject the setting.
+_GEMINI_LIVE_PROACTIVITY = {"proactivity": True} if GEMINI_LIVE_MODEL.startswith("gemini-2.5") else {}
 
 # Server-side automatic activity detection — replaces client-side VAD +
 # AgentSession endpointing. The defaults Live ships with are tuned for
@@ -75,6 +82,13 @@ _GEMINI_LIVE_REALTIME_INPUT_CONFIG = RealtimeInputConfig(
 # released. Tune per traffic; 5 minutes covers a full appointment booking with
 # headroom for slow speech / corrections.
 MAX_CALL_DURATION_SECONDS = int(os.environ.get("VOICE_AGENT_MAX_CALL_DURATION", "300"))
+
+# How long shutdown waits for background side effects (team emails). Must stay
+# under the worker's 10s shutdown_process_timeout.
+BACKGROUND_DRAIN_TIMEOUT_S = 8.0
+
+# Length of every appointment the voice agent books.
+APPOINTMENT_DURATION_MINUTES = 60
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("VoiceAgentWorker")
@@ -122,9 +136,15 @@ class VoiceAgent(Agent):
         agent_name: str = "",
         service_type: str = "",
         job_ctx: Optional[agents.JobContext] = None,
+        business_tz: ZoneInfo = ZoneInfo("UTC"),
+        working_hours: Optional[dict] = None,
     ):
         super().__init__(instructions=instructions)
         self.tenant_id = tenant_id
+        # Appointment times arrive as business-local wall-clock time.
+        self.business_tz = business_tz
+        # Empty on agents created before opening hours were required: no hours check.
+        self.working_hours = working_hours or {}
         self.call_id = call_id
         # Agent context — auto-injected into capture_lead notifications so
         # the LLM never has to know or pass its own identity. The team's
@@ -140,6 +160,27 @@ class VoiceAgent(Agent):
         self._job_ctx = job_ctx
         self._booking_completed = False  # idempotency guard for book_appointment
         self._lead_captured = False      # idempotency guard for capture_lead
+        # Side effects the caller should not wait on (team emails). Kept until
+        # the job shuts down so a hang-up never cancels them mid-send.
+        self._background_tasks: set[asyncio.Task] = set()
+
+    def _run_in_background(self, coro, name: str) -> None:
+        task = asyncio.create_task(coro, name=name)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def drain_background_tasks(self) -> None:
+        """Shutdown hook: let pending side effects finish before the job exits.
+
+        Bounded below the worker's 10s `shutdown_process_timeout` so shutdown
+        stays clean. https://docs.livekit.io/agents/server/job/
+        """
+        if not self._background_tasks:
+            return
+        _, pending = await asyncio.wait(set(self._background_tasks), timeout=BACKGROUND_DRAIN_TIMEOUT_S)
+        for task in pending:
+            logger.error("[SHUTDOWN] background task %s did not finish; cancelling", task.get_name())
+            task.cancel()
 
     # ------------------------------------------------------------------
     # Tool: book the appointment + send emails
@@ -158,7 +199,9 @@ class VoiceAgent(Agent):
         """Persist the appointment and send confirmation emails.
 
         Call this EXACTLY ONCE, after the caller has confirmed every field.
-        `appointment_datetime` must be ISO 8601 (e.g. "2025-12-25T14:30:00Z").
+        `appointment_datetime` is the business's LOCAL date and time as
+        YYYY-MM-DDTHH:MM (e.g. "2025-12-25T14:30"), exactly as agreed with the
+        caller, with no time zone; the server converts it to UTC.
         Returns a short status string for the LLM to react to: on success it
         instructs the LLM to deliver the closing line and call end_call; on
         failure it instructs the LLM to apologise and offer to retry.
@@ -173,8 +216,9 @@ class VoiceAgent(Agent):
                 "Booking failed: missing tenant context. Apologise to the "
                 "caller and call end_call."
             )
+        logger.info("[BOOK] requested appointment_datetime=%r tz=%s", appointment_datetime, self.business_tz.key)
         try:
-            appointment_dt = _parse_iso_datetime(appointment_datetime)
+            appointment_dt = local_wall_clock_to_utc(appointment_datetime, self.business_tz)
         except ValueError as exc:
             logger.warning("[BOOK] Bad datetime from LLM: %s", exc)
             return (
@@ -182,7 +226,18 @@ class VoiceAgent(Agent):
                 "and time clearly."
             )
 
-        from app.api.v1.services.appointment import appointment_service
+        if self.working_hours:
+            outside_hours = opening_hours_error(
+                appointment_dt.astimezone(self.business_tz), APPOINTMENT_DURATION_MINUTES, self.working_hours
+            )
+            if outside_hours:
+                logger.info("[BOOK] Rejected %s: %s", appointment_datetime, outside_hours)
+                return (
+                    f"Booking failed: {outside_hours}. Tell the caller and offer a time "
+                    "within opening hours."
+                )
+
+        from app.api.v1.services.appointment import AppointmentSlotUnavailable, appointment_service
 
         clean_email = (customer_email or "").strip() or None
         clean_name = customer_name.strip()
@@ -201,9 +256,16 @@ class VoiceAgent(Agent):
                 appointment_datetime=appointment_dt,
                 service_details=clean_details,
                 call_id=self.call_id,
+                duration_minutes=APPOINTMENT_DURATION_MINUTES,
                 # Own the email path so we can tell the LLM whether it
                 # actually went out, instead of pretending success.
                 send_email=False,
+            )
+        except AppointmentSlotUnavailable as exc:
+            logger.info("[BOOK] Rejected %s: %s", appointment_datetime, exc)
+            return (
+                f"Booking failed: {exc}. Tell the caller why in plain words and "
+                "offer a different time."
             )
         except Exception:
             logger.exception("[BOOK] create_appointment crashed")
@@ -213,12 +275,35 @@ class VoiceAgent(Agent):
             )
 
         if not appointment:
-            # create_appointment returns None on validation/persistence errors;
-            # it has already logged the cause.
+            # create_appointment returns None when saving fails; it has
+            # already logged the cause.
             return (
-                "Booking failed (the time may be unavailable). Offer the "
-                "caller a different time or call end_call."
+                "Booking failed due to a system error. Apologise to the "
+                "caller and call end_call."
             )
+
+        # Emails show the time the caller agreed to, in the business's zone.
+        local_appointment_dt = appointment_dt.astimezone(self.business_tz)
+
+        # Team-notification email — uses the SAME generic `send_lead_notification`
+        # primitive that capture_lead uses, so the team inbox gets one
+        # consistent format for every captured "thing" across every agent
+        # vertical (appointment bookings AND lead captures). The caller never
+        # hears about it, so it runs in the background instead of adding an
+        # SMTP round trip (1-3s) of silence before the agent replies.
+        self._run_in_background(
+            self._notify_team_of_booking(
+                customer_name=clean_name,
+                customer_phone=customer_phone.strip(),
+                customer_email=clean_email or "",
+                appointment_datetime=local_appointment_dt,
+                service_type=clean_service,
+                service_address=clean_address,
+                service_details=clean_details or "",
+                appointment_id=appointment.get("id") or "",
+            ),
+            name=f"team-email:{appointment.get('id')}",
+        )
 
         # Send the customer confirmation ourselves so we can read the
         # boolean status. `send_appointment_confirmation` catches its own
@@ -236,7 +321,7 @@ class VoiceAgent(Agent):
                     await appointment_service.email_service.send_appointment_confirmation(
                         clean_email,
                         clean_name,
-                        appointment_dt,
+                        local_appointment_dt,
                         clean_service,
                         clean_address,
                         appointment_id=appointment.get("id"),
@@ -246,32 +331,10 @@ class VoiceAgent(Agent):
             except Exception:
                 logger.exception("[BOOK] customer confirmation email send raised")
 
-        # Team-notification email — uses the SAME generic `send_lead_notification`
-        # primitive that capture_lead uses, so the team inbox gets one
-        # consistent format for every captured "thing" across every agent
-        # vertical (appointment bookings AND lead captures). Non-fatal: we
-        # never let a flaky team email sink the booking.
-        team_email_sent = False
-        try:
-            team_email_sent = await self._send_team_lead_notification_for_appointment(
-                customer_name=clean_name,
-                customer_phone=customer_phone.strip(),
-                customer_email=clean_email or "",
-                appointment_datetime=appointment_dt,
-                service_type=clean_service,
-                service_address=clean_address,
-                service_details=clean_details or "",
-                appointment_id=appointment.get("id") or "",
-            )
-        except Exception as exc:
-            logger.warning("[BOOK] Team notification failed (non-fatal): %s", exc)
-
         self._booking_completed = True
         logger.info(
-            "[BOOK] Created appointment id=%s tenant=%s call=%s "
-            "customer_email_sent=%s team_email_sent=%s",
-            appointment.get("id"), self.tenant_id, self.call_id,
-            customer_email_sent, team_email_sent,
+            "[BOOK] Created appointment id=%s tenant=%s call=%s customer_email_sent=%s",
+            appointment.get("id"), self.tenant_id, self.call_id, customer_email_sent,
         )
         if customer_email_sent:
             return (
@@ -463,6 +526,14 @@ class VoiceAgent(Agent):
             )
         return "Appointment confirmation email sent successfully."
 
+    async def _notify_team_of_booking(self, **booking) -> None:
+        """Background wrapper: never lets a flaky team email sink the booking."""
+        try:
+            sent = await self._send_team_lead_notification_for_appointment(**booking)
+            logger.info("[BOOK] team notification for %s sent=%s", booking.get("appointment_id"), sent)
+        except Exception as exc:
+            logger.warning("[BOOK] Team notification failed (non-fatal): %s", exc)
+
     async def _send_team_lead_notification_for_appointment(
         self,
         customer_name: str,
@@ -571,9 +642,9 @@ class VoiceAgent(Agent):
 
         # Step 2b: suppress a repeated closing line.
         #
-        # `proactivity=True` (which we need so the model OPENS the call with
-        # the greeting) also makes the model spontaneously start a SECOND
-        # turn — another goodbye / "is there anything else?" — in the gap
+        # Proactive audio (always on for gemini-3.8-live) can make the model
+        # spontaneously start a SECOND turn — another goodbye / "is there
+        # anything else?" — in the gap
         # between the intended goodbye draining above and the room being
         # deleted below. The caller hears the closing line twice.
         #
@@ -637,25 +708,35 @@ class VoiceAgent(Agent):
 # =========================================================
 # ENTRYPOINT
 # =========================================================
+async def _load_business_timezone(tenant_id: Optional[str], agent_timezone: str) -> ZoneInfo:
+    """Business time zone: the agent's setting, then tenant record, then business info, then DEFAULT_BUSINESS_TIMEZONE."""
+    from app.services.store import store
+
+    if agent_timezone:
+        return resolve_business_timezone([agent_timezone])
+    if not tenant_id:
+        return resolve_business_timezone([])
+    tenant, business = await asyncio.gather(store.get_tenant(tenant_id), store.get_business_config(tenant_id))
+    return resolve_business_timezone([(tenant or {}).get("timezone"), (business or {}).get("timezone")])
+
+
 async def entrypoint(ctx: agents.JobContext):
     logger.info("=" * 80)
     logger.info("[WORKER ENTRYPOINT] Voice agent starting")
     logger.info(f"[WORKER ENTRYPOINT] Room: {ctx.room.name}")
     logger.info("=" * 80)
 
-    # 1️⃣ Connect first
+    # 1️⃣ Connect, then wait for the caller. `wait_for_participant` returns as
+    # soon as the caller is in the room (immediately if they already are), so
+    # there is no fixed delay and no race with a slow SIP join.
+    # https://docs.livekit.io/agents/server/job/
     await ctx.connect()
-    await asyncio.sleep(0.5)
+    caller = await ctx.wait_for_participant()
 
     # 2️⃣ Determine connection type: SIP (phone) or WebRTC (browser)
-    sip_participant = None
-    for p in ctx.room.remote_participants.values():
-        if p.attributes:
-            # Check if this is a SIP participant (has SIP attributes)
-            attrs = p.attributes
-            if attrs.get("lk_callid") or attrs.get("sip.h.x-lk-callid") or attrs.get("sip.twilio.callSid"):
-                sip_participant = p
-                break
+    attrs = caller.attributes or {}
+    is_sip = bool(attrs.get("lk_callid") or attrs.get("sip.h.x-lk-callid") or attrs.get("sip.twilio.callSid"))
+    sip_participant = caller if is_sip else None
 
     config = None
     tenant_id = None
@@ -712,11 +793,19 @@ async def entrypoint(ctx: agents.JobContext):
     agent_data = config.get("agent_data") or {}
     agent_name = agent_data.get("name", "Assistant")
     greeting_message = agent_data.get("greeting_message") or ""
+    business_tz = await _load_business_timezone(tenant_id, agent_data.get("timezone") or "")
+    working_hours = agent_data.get("working_hours") or {}
+    if not working_hours:
+        logger.warning("[WORKER ENTRYPOINT] Agent %s has no opening hours; bookings are not limited to them", agent_data.get("id"))
+    schedule_context = describe_current_time(business_tz)
+    if working_hours:
+        schedule_context += describe_opening_hours(working_hours, APPOINTMENT_DURATION_MINUTES)
     instructions = build_agent_instructions(
         service_type=service_type,
         agent_name=agent_name,
         greeting_message=greeting_message,
         system_prompt=agent_data.get("system_prompt"),
+        schedule_context=schedule_context,
     )
 
     # 5️⃣ Create agent. Pass the JobContext through so the agent can call
@@ -731,6 +820,8 @@ async def entrypoint(ctx: agents.JobContext):
         agent_name=agent_name,
         service_type=service_type,
         job_ctx=ctx,
+        business_tz=business_tz,
+        working_hours=working_hours,
     )
 
 # =====================================================
@@ -743,9 +834,8 @@ async def entrypoint(ctx: agents.JobContext):
     # client-side endpointing knobs — they'd just add a redundant
     # processing hop before the model sees the audio.
     #
-    # Latency tuning lives on the RealtimeModel via `realtime_input_config`
-    # and `proactivity` — both of which push tightening to the model
-    # boundary where it actually matters.
+    # Latency tuning lives on the RealtimeModel via `realtime_input_config`,
+    # which pushes tightening to the model boundary where it actually matters.
     # https://ai.google.dev/gemini-api/docs/live
     chosen_voice = (config.get("voice_id") or "").strip()
     live_voice = chosen_voice if chosen_voice in _GEMINI_LIVE_VOICES else GEMINI_LIVE_DEFAULT_VOICE
@@ -766,13 +856,11 @@ async def entrypoint(ctx: agents.JobContext):
             input_audio_transcription=None,
             output_audio_transcription=None,
             realtime_input_config=_GEMINI_LIVE_REALTIME_INPUT_CONFIG,
-            # Proactive audio: lets the model open the conversation (the
-            # greeting) and supports generate_reply()-driven first turns.
-            # Supported on the 2.5 native-audio model.
-            proactivity=True,
+            **_GEMINI_LIVE_PROACTIVITY,
         ),
     )
 
+    ctx.add_shutdown_callback(agent.drain_background_tasks)
     await session.start(room=ctx.room, agent=agent)
     logger.info("[WORKER ENTRYPOINT] ✓ Agent session started")
 

@@ -41,6 +41,8 @@ class AgentService:
             "greeting_message": agent_data.greeting_message,
             "service_type": agent_data.service_type,
             "system_prompt": (agent_data.system_prompt or "").strip(),
+            "timezone": agent_data.timezone,
+            "working_hours": agent_data.model_dump()["working_hours"],
             "status": "active",
             "created_at": datetime.now(timezone.utc).isoformat(),
             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -81,6 +83,10 @@ class AgentService:
             update_data["system_prompt"] = agent_data.system_prompt.strip()
         if agent_data.status is not None:
             update_data["status"] = agent_data.status
+        if agent_data.timezone is not None:
+            update_data["timezone"] = agent_data.timezone
+        if agent_data.working_hours is not None:
+            update_data["working_hours"] = agent_data.model_dump()["working_hours"]
 
         updated = await store.update_agent(agent_id, update_data)
         return self._ensure_voice_agent_type(updated)

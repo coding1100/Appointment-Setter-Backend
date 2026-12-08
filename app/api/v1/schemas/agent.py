@@ -2,11 +2,15 @@
 Agent schemas for API requests and responses.
 """
 
-from typing import Optional
+from typing import Annotated, Dict, Optional
 
-from pydantic import BaseModel, Field, validator
+from pydantic import AfterValidator, BaseModel, Field, validator
 
+from app.core.business_time import validate_timezone
+from app.core.opening_hours import OpeningHours
 from app.core.validators import validate_service_type
+
+TimeZoneName = Annotated[str, AfterValidator(validate_timezone)]
 
 
 class AgentCreate(BaseModel):
@@ -22,6 +26,10 @@ class AgentCreate(BaseModel):
         min_length=1,
         max_length=4000,
         description="Custom system prompt for the agent. Falls back to service-type template when omitted.",
+    )
+    timezone: TimeZoneName = Field(..., description="IANA time zone the business runs in (e.g. 'America/New_York')")
+    working_hours: OpeningHours = Field(
+        ..., description="Opening hours the agent books within, per weekday; days left out are closed"
     )
 
     @validator("service_type")
@@ -40,6 +48,8 @@ class AgentUpdate(BaseModel):
     service_type: Optional[str] = None
     system_prompt: Optional[str] = Field(None, min_length=1, max_length=4000)
     status: Optional[str] = None
+    timezone: Optional[TimeZoneName] = None
+    working_hours: Optional[OpeningHours] = None
 
     @validator("service_type")
     def validate_service_type(cls, v):
@@ -61,6 +71,9 @@ class AgentResponse(BaseModel):
     greeting_message: str
     service_type: str
     system_prompt: str = ""
+    # Empty on agents created before opening hours were required.
+    timezone: str = ""
+    working_hours: Dict[str, Dict[str, str]] = {}
     status: str
     created_at: str
     updated_at: str

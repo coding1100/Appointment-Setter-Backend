@@ -16,6 +16,10 @@ from app.services.store import store
 logger = logging.getLogger(__name__)
 
 
+class AppointmentSlotUnavailable(ValueError):
+    """The requested time cannot be booked; the message says why."""
+
+
 class AppointmentService:
     """Service class for appointment operations using PostgreSQL."""
 
@@ -46,17 +50,17 @@ class AppointmentService:
         email success/failure (e.g. the voice worker, which has to tell
         the caller whether to expect an email) should pass `send_email=False`
         and call `email_service.send_appointment_confirmation` themselves.
+
+        Raises AppointmentSlotUnavailable with the reason when the time cannot
+        be booked; returns None on any other failure.
         """
+        is_valid, error_message = await self.scheduling_service.validate_appointment_time(
+            tenant_id, appointment_datetime, duration_minutes
+        )
+        if not is_valid:
+            raise AppointmentSlotUnavailable(error_message)
+
         try:
-            # Validate appointment time
-            is_valid, error_message = await self.scheduling_service.validate_appointment_time(
-                tenant_id, appointment_datetime, duration_minutes
-            )
-
-            if not is_valid:
-                raise ValueError(error_message)
-
-            # Create appointment
             customer_org = await store.get_org_by_legacy_tenant_id(tenant_id, prefer_customer=True)
             appointment_dict = {
                 "id": str(uuid.uuid4()),
@@ -182,7 +186,7 @@ class AppointmentService:
         )
 
         if not is_valid:
-            raise ValueError(error_message)
+            raise AppointmentSlotUnavailable(error_message)
 
         update_data = {
             "appointment_datetime": new_datetime.isoformat(),

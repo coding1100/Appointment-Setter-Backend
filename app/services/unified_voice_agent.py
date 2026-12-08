@@ -672,6 +672,8 @@ class UnifiedVoiceAgentService:
             "greeting_message": agent_data.get("greeting_message"),
             "service_type": agent_data.get("service_type"),
             "system_prompt": agent_data.get("system_prompt") or "",
+            "timezone": agent_data.get("timezone") or "",
+            "working_hours": agent_data.get("working_hours") or {},
             "tenant_id": agent_data.get("tenant_id"),
         }
 
