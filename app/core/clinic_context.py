@@ -6,7 +6,8 @@ name, address and phone:
 
     {"business_name": "MediZone", "address": "...", "contact_phone": "...",
      "doctors": [{"name": "Dr. Maya Chen", "specialty": "Family medicine"}],
-     "services": ["Annual physical", "Flu shot"]}
+     "services": ["Annual physical", "Flu shot"],
+     "insurance": "Most major plans; the front desk confirms coverage."}
 
 Opening hours are described separately (see `app.core.opening_hours`).
 """
@@ -46,7 +47,12 @@ def describe_clinic(business: Optional[Mapping[str, Any]]) -> str:
     services = _lines(_service_name(s) for s in business.get("services") or [])
     details = _lines(
         f"{label}: {_text(business.get(key))}"
-        for label, key in (("Address", "address"), ("Phone", "contact_phone"), ("Website", "website"))
+        for label, key in (
+            ("Address", "address"),
+            ("Phone", "contact_phone"),
+            ("Website", "website"),
+            ("Insurance", "insurance"),
+        )
         if _text(business.get(key))
     )
     if not (doctors or services or details):
@@ -58,7 +64,7 @@ def describe_clinic(business: Optional[Mapping[str, Any]]) -> str:
     if services:
         blocks.append("Services offered:\n" + "\n".join(services))
     if details:
-        blocks.append("Location and contact:\n" + "\n".join(details))
+        blocks.append("Location, contact and insurance:\n" + "\n".join(details))
     blocks.append(
         "If the caller asks whether the clinic offers something, answer from the lists above. "
         "If it is not listed, say you don't see it and offer to book a general visit. "

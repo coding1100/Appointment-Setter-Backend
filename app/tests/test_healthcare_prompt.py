@@ -13,6 +13,7 @@ BUSINESS = {
         {"name": "Dr. Omar Haddad", "specialty": "Pediatrics"},
     ],
     "services": ["Annual physical", {"name": "Flu shot"}],
+    "insurance": "Most major plans; the front desk confirms coverage.",
 }
 
 
@@ -35,6 +36,7 @@ def test_prompt_names_the_clinic_and_lists_doctors_and_services():
     assert "Dr. Maya Chen (Family medicine)" in prompt
     assert "- Flu shot" in prompt and "- Annual physical" in prompt
     assert "250 W 57th St" in prompt
+    assert "Insurance: Most major plans" in prompt
 
 
 def test_prompt_covers_intake_and_changing_appointments():
