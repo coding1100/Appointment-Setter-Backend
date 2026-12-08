@@ -42,6 +42,7 @@ from app.core.config import (
     LIVEKIT_URL,
 )
 from app.core.business_time import describe_current_time, local_wall_clock_to_utc, resolve_business_timezone
+from app.core.clinic_context import clinic_name, describe_clinic
 from app.core.opening_hours import describe_opening_hours, opening_hours_error
 from app.core.prompts import build_agent_instructions
 
@@ -121,6 +122,9 @@ class VoiceAgent(Agent):
     Tools exposed to the LLM (kept minimal — every extra @function_tool
     inflates the per-turn schema the model evaluates):
       * ``book_appointment`` — appointment-booking agents; persists + emails.
+      * ``find_my_appointments`` / ``reschedule_appointment`` /
+        ``cancel_appointment``: change an existing appointment of the
+        caller, always within this agent's tenant.
       * ``capture_lead``     — lead-capture agents (e.g. Lisa); emails team.
       * ``end_call``         — terminate the session after the closing line.
 
@@ -139,9 +143,12 @@ class VoiceAgent(Agent):
         job_ctx: Optional[agents.JobContext] = None,
         business_tz: ZoneInfo = ZoneInfo("UTC"),
         working_hours: Optional[dict] = None,
+        caller_phone: str = "",
     ):
         super().__init__(instructions=instructions)
         self.tenant_id = tenant_id
+        # Caller ID from the SIP participant ("" for browser tests).
+        self.caller_phone = (caller_phone or "").strip()
         # Appointment times arrive as business-local wall-clock time.
         self.business_tz = business_tz
         # Empty on agents created before opening hours were required: no hours check.
@@ -161,6 +168,9 @@ class VoiceAgent(Agent):
         self._job_ctx = job_ctx
         self._booking_completed = False  # idempotency guard for book_appointment
         self._lead_captured = False      # idempotency guard for capture_lead
+        # Appointments the caller may change: only what find_my_appointments
+        # returned in this call (already limited to this tenant).
+        self._found_appointments: list[dict] = []
         # Side effects the caller should not wait on (team emails). Kept until
         # the job shuts down so a hang-up never cancels them mid-send.
         self._background_tasks: set[asyncio.Task] = set()
@@ -199,7 +209,10 @@ class VoiceAgent(Agent):
     ) -> str:
         """Persist the appointment and send confirmation emails.
 
-        Call this EXACTLY ONCE, after the caller has confirmed every field.
+        `customer_email` may be "" when the caller has none; no email is sent
+        then, and the reply tells the LLM not to mention one.
+
+        Call this EXACTLY ONCE, as soon as the last required answer is in.
         `appointment_datetime` is the business's LOCAL date and time as
         YYYY-MM-DDTHH:MM (e.g. "2025-12-25T14:30"), exactly as agreed with the
         caller, with no time zone; the server converts it to UTC.
@@ -343,11 +356,145 @@ class VoiceAgent(Agent):
                 "short closing line out loud that confirms the email is on "
                 "its way, then call end_call."
             )
+        if not clean_email:
+            return (
+                "Appointment booked. The caller gave no email, so none was "
+                "sent. Speak a short closing line out loud that says they "
+                "are all set, do NOT mention an email, then call end_call."
+            )
         return (
             "Appointment booked, BUT the confirmation email did NOT go "
             "out (SMTP failure - check backend logs). Speak a short closing "
             "line out loud that apologises briefly and says a teammate will "
             "follow up by phone, then call end_call. Do NOT promise an email."
+        )
+
+    # ------------------------------------------------------------------
+    # Tools: find, move or cancel the caller's existing appointment
+    # ------------------------------------------------------------------
+    def _spoken_when(self, iso_value: str) -> str:
+        from app.core.response_mappers import parse_iso_timestamp
+
+        when = parse_iso_timestamp(iso_value)
+        if not when:
+            return "an unknown time"
+        local = when.astimezone(self.business_tz)
+        return f"{local:%A, %B} {local.day} at {local.hour % 12 or 12}:{local:%M %p}"
+
+    def _found_appointment(self, appointment_number: int) -> Optional[dict]:
+        """The appointment find_my_appointments listed under this number, if any."""
+        if 1 <= appointment_number <= len(self._found_appointments):
+            appointment = self._found_appointments[appointment_number - 1]
+            if appointment.get("tenant_id") == self.tenant_id:
+                return appointment
+        return None
+
+    @function_tool
+    async def find_my_appointments(self, phone_number: str = "") -> str:
+        """Look up the caller's upcoming appointments at this clinic.
+
+        Call with no arguments first: it uses the number the caller is
+        phoning from. If nothing is found, ask the caller for the number the
+        appointment was booked under and pass it as `phone_number`.
+        Returns the appointments, numbered from 1; use those numbers with
+        reschedule_appointment and cancel_appointment.
+        """
+        if not self.tenant_id:
+            logger.error("[FIND] tenant_id missing on VoiceAgent; cannot look up appointments")
+            return "Lookup failed: missing tenant context. Apologise to the caller and call end_call."
+        number = (phone_number or "").strip() or self.caller_phone
+        if not number:
+            return "No phone number to search with. Ask the caller for the number the appointment was booked under."
+
+        from app.api.v1.services.appointment import appointment_service
+
+        try:
+            found = await appointment_service.find_upcoming_by_phone(self.tenant_id, number)
+        except Exception:
+            logger.exception("[FIND] appointment lookup crashed")
+            return "Lookup failed due to a system error. Apologise to the caller and offer to take their details instead."
+
+        self._found_appointments = found
+        logger.info("[FIND] tenant=%s call=%s matches=%d", self.tenant_id, self.call_id, len(found))
+        if not found:
+            return "No upcoming appointment found for that number. Tell the caller and offer to book a new one."
+        lines = []
+        for index, appointment in enumerate(found, start=1):
+            line = f"{index}. {self._spoken_when(appointment.get('appointment_datetime'))}, {appointment.get('service_type') or 'visit'}"
+            if appointment.get("service_details"):
+                line += f" ({appointment['service_details']})"
+            lines.append(line)
+        return "Upcoming appointments:\n" + "\n".join(lines)
+
+    @function_tool
+    async def reschedule_appointment(self, appointment_number: int, new_datetime: str) -> str:
+        """Move one of the caller's appointments found by find_my_appointments.
+
+        `appointment_number` is its number in that list. `new_datetime` is the
+        business's LOCAL date and time as YYYY-MM-DDTHH:MM, with no time zone.
+        """
+        appointment = self._found_appointment(appointment_number)
+        if not appointment:
+            return "No such appointment. Call find_my_appointments first and use a number from its list."
+        try:
+            new_dt = local_wall_clock_to_utc(new_datetime, self.business_tz)
+        except ValueError as exc:
+            return f"Reschedule failed: {exc}. Ask the caller to restate the date and time clearly."
+
+        duration = appointment.get("duration_minutes") or APPOINTMENT_DURATION_MINUTES
+        if self.working_hours:
+            outside_hours = opening_hours_error(new_dt.astimezone(self.business_tz), duration, self.working_hours)
+            if outside_hours:
+                return f"Reschedule failed: {outside_hours}. Tell the caller and offer a time within opening hours."
+
+        from app.api.v1.services.appointment import AppointmentSlotUnavailable, appointment_service
+
+        try:
+            updated = await appointment_service.reschedule_appointment(
+                appointment["id"], new_dt, reason="Rescheduled by the patient on a phone call"
+            )
+        except AppointmentSlotUnavailable as exc:
+            return f"Reschedule failed: {exc}. Tell the caller why in plain words and offer a different time."
+        except Exception:
+            logger.exception("[RESCHEDULE] crashed")
+            return "Reschedule failed due to a system error. Apologise to the caller and call end_call."
+        if not updated:
+            return "Reschedule failed due to a system error. Apologise to the caller and call end_call."
+
+        self._found_appointments[appointment_number - 1] = updated
+        logger.info("[RESCHEDULE] appointment=%s tenant=%s call=%s", appointment["id"], self.tenant_id, self.call_id)
+        return (
+            f"Appointment moved to {self._spoken_when(updated.get('appointment_datetime'))}. "
+            "Speak a short closing line out loud, then call end_call."
+        )
+
+    @function_tool
+    async def cancel_appointment(self, appointment_number: int) -> str:
+        """Cancel one of the caller's appointments found by find_my_appointments.
+
+        `appointment_number` is its number in that list.
+        """
+        appointment = self._found_appointment(appointment_number)
+        if not appointment:
+            return "No such appointment. Call find_my_appointments first and use a number from its list."
+
+        from app.api.v1.services.appointment import appointment_service
+
+        try:
+            cancelled = await appointment_service.cancel_appointment(
+                appointment["id"], reason="Cancelled by the patient on a phone call"
+            )
+        except Exception:
+            logger.exception("[CANCEL] crashed")
+            return "Cancellation failed due to a system error. Apologise to the caller and call end_call."
+        if not cancelled:
+            return "Cancellation failed due to a system error. Apologise to the caller and call end_call."
+
+        self._found_appointments.pop(appointment_number - 1)
+        logger.info("[CANCEL] appointment=%s tenant=%s call=%s", appointment["id"], self.tenant_id, self.call_id)
+        return (
+            f"Appointment on {self._spoken_when(cancelled.get('appointment_datetime'))} cancelled. "
+            "Offer to book a new time; if the caller declines, speak a short closing line out loud, then call end_call."
         )
 
     # ------------------------------------------------------------------
@@ -721,6 +868,16 @@ async def _load_business_timezone(tenant_id: Optional[str], agent_timezone: str)
     return resolve_business_timezone([(tenant or {}).get("timezone"), (business or {}).get("timezone")])
 
 
+async def _load_clinic_profile(tenant_id: Optional[str]) -> tuple[str, str]:
+    """(clinic name, prompt block with its doctors, services and contact details) for a healthcare tenant."""
+    if not tenant_id:
+        return "", ""
+    from app.services.store import store
+
+    tenant, business = await asyncio.gather(store.get_tenant(tenant_id), store.get_business_config(tenant_id))
+    return clinic_name(tenant, business), describe_clinic(business)
+
+
 async def entrypoint(ctx: agents.JobContext):
     logger.info("=" * 80)
     logger.info("[WORKER ENTRYPOINT] Voice agent starting")
@@ -801,12 +958,15 @@ async def entrypoint(ctx: agents.JobContext):
     schedule_context = describe_current_time(business_tz)
     if working_hours:
         schedule_context += describe_opening_hours(working_hours, APPOINTMENT_DURATION_MINUTES)
+    business_name, clinic_context = await _load_clinic_profile(tenant_id) if service_type == "Healthcare" else ("", "")
     instructions = build_agent_instructions(
         service_type=service_type,
         agent_name=agent_name,
         greeting_message=greeting_message,
         system_prompt=agent_data.get("system_prompt"),
         schedule_context=schedule_context,
+        business_name=business_name,
+        clinic_context=clinic_context,
     )
 
     # 5️⃣ Create agent. Pass the JobContext through so the agent can call
@@ -823,6 +983,7 @@ async def entrypoint(ctx: agents.JobContext):
         job_ctx=ctx,
         business_tz=business_tz,
         working_hours=working_hours,
+        caller_phone=attrs.get("sip.phoneNumber", "") if sip_participant else "",
     )
 
 # =====================================================

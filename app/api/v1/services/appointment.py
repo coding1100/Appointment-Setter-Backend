@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from app.api.v1.services.scheduling import SchedulingService
+from app.api.v1.services.scheduling import SLOT_HOLDING_STATUSES, SchedulingService
 from app.core.response_mappers import parse_iso_timestamp
 from app.services.email.service import EmailService
 from app.services.store import store
@@ -18,6 +18,12 @@ logger = logging.getLogger(__name__)
 
 class AppointmentSlotUnavailable(ValueError):
     """The requested time cannot be booked; the message says why."""
+
+
+def _phone_key(phone: Optional[str]) -> str:
+    """Last 10 digits of a phone number; "" when it has fewer than 10."""
+    digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
+    return digits[-10:] if len(digits) >= 10 else ""
 
 
 class AppointmentService:
@@ -137,6 +143,29 @@ class AppointmentService:
 
         return filtered_appointments
 
+    async def find_upcoming_by_phone(
+        self, tenant_id: str, phone: str, limit: int = 3, now: Optional[datetime] = None
+    ) -> List[Dict[str, Any]]:
+        """A tenant's upcoming, still-open appointments booked under `phone`, soonest first.
+
+        Only this tenant's appointments are ever searched. Phone numbers match
+        on their last 10 digits, so "+1 (212) 555-0142" and "2125550142" agree.
+        """
+        wanted = _phone_key(phone)
+        if not wanted:
+            return []
+        start = (now or datetime.now(timezone.utc)).isoformat()
+        end = (datetime.now(timezone.utc) + timedelta(days=365)).isoformat()
+        candidates = await store.list_appointments_by_date_range(
+            tenant_id=tenant_id, start_date=start, end_date=end, statuses=SLOT_HOLDING_STATUSES
+        )
+        matches = [
+            appointment
+            for appointment in candidates
+            if appointment.get("tenant_id") == tenant_id and _phone_key(appointment.get("customer_phone")) == wanted
+        ]
+        return matches[:limit]
+
     async def update_appointment_status(
         self, appointment_id: str, status: str, notes: Optional[str] = None
     ) -> Optional[Dict[str, Any]]:
@@ -182,7 +211,10 @@ class AppointmentService:
             return None
 
         is_valid, error_message = await self.scheduling_service.validate_appointment_time(
-            appointment["tenant_id"], new_datetime, appointment.get("duration_minutes", 60)
+            appointment["tenant_id"],
+            new_datetime,
+            appointment.get("duration_minutes", 60),
+            exclude_appointment_id=appointment_id,
         )
 
         if not is_valid:

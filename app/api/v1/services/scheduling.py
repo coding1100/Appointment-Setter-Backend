@@ -14,6 +14,10 @@ from app.core.async_redis import async_redis_client
 from app.services.store import store
 
 
+# Statuses whose appointments still occupy their time slot.
+SLOT_HOLDING_STATUSES = ["scheduled", "confirmed", "rescheduled"]
+
+
 @dataclass
 class TimeSlot:
     """Time slot representation."""
@@ -81,7 +85,7 @@ class SchedulingService:
         query_end = (end_date + timedelta(days=1)).isoformat()
 
         existing_appointments = await store.list_appointments_by_date_range(
-            tenant_id=tenant_id, start_date=query_start, end_date=query_end, statuses=["scheduled", "confirmed"]
+            tenant_id=tenant_id, start_date=query_start, end_date=query_end, statuses=SLOT_HOLDING_STATUSES
         )
 
         current_date = start_date
@@ -138,7 +142,7 @@ class SchedulingService:
         buffer = timedelta(minutes=buffer_minutes)
 
         for appointment in existing_appointments:
-            if appointment.get("status") in ["scheduled", "confirmed"]:
+            if appointment.get("status") in SLOT_HOLDING_STATUSES:
                 from app.core.response_mappers import parse_iso_timestamp
 
                 appointment_start = parse_iso_timestamp(appointment["appointment_datetime"])
@@ -205,9 +209,17 @@ class SchedulingService:
             return None
 
     async def validate_appointment_time(
-        self, tenant_id: str, appointment_datetime: datetime, duration_minutes: int = 60
+        self,
+        tenant_id: str,
+        appointment_datetime: datetime,
+        duration_minutes: int = 60,
+        exclude_appointment_id: Optional[str] = None,
     ) -> Tuple[bool, Optional[str]]:
-        """Validate if an appointment time is available."""
+        """Validate if an appointment time is available.
+
+        `exclude_appointment_id` is the appointment being moved, so it does not
+        conflict with its own current slot.
+        """
         try:
             # Check if the appointment is in the past
             if appointment_datetime < datetime.now(timezone.utc):
@@ -228,12 +240,14 @@ class SchedulingService:
             query_end = (appointment_end + timedelta(days=buffer_days)).isoformat()
 
             existing_appointments = await store.list_appointments_by_date_range(
-                tenant_id=tenant_id, start_date=query_start, end_date=query_end, statuses=["scheduled", "confirmed"]
+                tenant_id=tenant_id, start_date=query_start, end_date=query_end, statuses=SLOT_HOLDING_STATUSES
             )
 
             # Check for overlaps with 15-minute buffer (consistent with generate_available_slots)
             buffer_minutes = 15
             for appointment in existing_appointments:
+                if exclude_appointment_id and appointment.get("id") == exclude_appointment_id:
+                    continue
                 from app.core.response_mappers import parse_iso_timestamp
 
                 existing_start = parse_iso_timestamp(appointment["appointment_datetime"])
