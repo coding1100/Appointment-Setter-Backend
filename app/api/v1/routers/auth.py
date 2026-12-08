@@ -18,6 +18,7 @@ from app.api.v1.schemas.auth import (
     TokenResponse,
     UserCreate,
     UserLogin,
+    UserRegister,
     UserResponse,
     UserUpdate,
 )
@@ -326,7 +327,7 @@ def get_client_ip(request: Request) -> str:
 
 
 @router.post("/register", response_model=UserResponse)
-async def register_user(user_data: UserCreate, request: Request):
+async def register_user(user_data: UserRegister, request: Request):
     """Register a new user."""
     # Rate limiting: 10 requests per minute per IP
     security_service = get_security_service()
@@ -339,8 +340,8 @@ async def register_user(user_data: UserCreate, request: Request):
         if existing_user:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email already registered")
 
-        # Create user
-        user = await auth_service.create_user(user_data)
+        # Public sign-up always yields a default-role user with no tenant.
+        user = await auth_service.create_user(UserCreate(**user_data.dict()))
 
         from app.core.response_mappers import to_user_response
 

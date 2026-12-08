@@ -24,21 +24,30 @@ class TokenResponse(BaseModel):
 
 
 # User schemas
-class UserCreate(BaseModel):
-    """Schema for creating a new user."""
+class UserRegister(BaseModel):
+    """Public self-registration payload.
+
+    Deliberately has no role or tenant fields: anything a caller sends for
+    those is ignored, so sign-up can never create a privileged account.
+    """
 
     email: EmailStr
     username: str = Field(..., min_length=3, max_length=72)
     password: str = Field(..., min_length=8, max_length=72)
     first_name: str = Field(..., min_length=1, max_length=72)
     last_name: str = Field(..., min_length=1, max_length=72)
-    role: UserRole = Field(default=UserRole.TENANT_USER)
-    tenant_id: Optional[UUID] = Field(None, description="Required for tenant users")
 
     @validator("password")
     def validate_password(cls, v):
         """Validate password strength."""
         return validate_password(v)
+
+
+class UserCreate(UserRegister):
+    """Schema for creating a user from trusted, already-authorised code paths."""
+
+    role: UserRole = Field(default=UserRole.TENANT_USER)
+    tenant_id: Optional[UUID] = Field(None, description="Required for tenant users")
 
 
 class UserUpdate(BaseModel):
